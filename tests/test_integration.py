@@ -7,7 +7,9 @@ from sim.parser import parse_file
 from sim.reference import run_reference
 
 PROGRAMS = ["programs/example_loop.asm", "programs/hazards_no_loop.asm",
-            "programs/address_clash.asm"]
+            "programs/address_clash.asm", "programs/raw_chain.asm",
+            "programs/waw_war.asm", "programs/nested_branches.asm",
+            "programs/cache_misses.asm", "programs/full_stations.asm"]
 
 
 @pytest.mark.parametrize("mode", ["tomasulo", "pipeline"])
