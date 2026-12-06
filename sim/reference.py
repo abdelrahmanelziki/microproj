@@ -12,8 +12,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sim.alu import branch_taken, compute, effective_address
 from sim.config import SimConfig
-from sim.isa import Instruction
+from sim.isa import BRANCHES, LOADS, STORES, Instruction, Op, access_size, decode, encode
 from sim.memory.memory import Memory
 from sim.registers import RegisterFile
 
@@ -28,4 +29,41 @@ class ReferenceResult:
 def run_reference(program: list[Instruction], config: SimConfig,
                   max_steps: int = 100_000) -> ReferenceResult:
     """Execute until pc runs past the last instruction. Raise if max_steps is hit (infinite loop)."""
-    raise NotImplementedError("P1: reference interpreter")
+    registers = RegisterFile(config.initial_int_regs, config.initial_fp_regs)
+    memory = Memory(config.memory_size, config.initial_memory)
+    pc = 0
+    executed = 0
+
+    while 0 <= pc < len(program):
+        if executed >= max_steps:
+            raise RuntimeError(f"reference execution exceeded max_steps={max_steps}")
+        instruction = program[pc]
+        next_pc = pc + 1
+        op = instruction.op
+
+        if op in (Op.ADD_D, Op.SUB_D, Op.MUL_D, Op.DIV_D,
+                  Op.ADD_S, Op.SUB_S, Op.MUL_S, Op.DIV_S):
+            result = compute(op, registers.get(instruction.rs), registers.get(instruction.rt))
+            registers.set(instruction.rd, result)
+        elif op in (Op.ADDI, Op.SUBI):
+            result = compute(op, registers.get(instruction.rs), imm=instruction.imm)
+            registers.set(instruction.rd, result)
+        elif op in BRANCHES:
+            if branch_taken(op, registers.get(instruction.rs), registers.get(instruction.rt)):
+                if instruction.target is None:
+                    raise ValueError(f"branch at pc {pc} has no resolved target")
+                next_pc = instruction.target
+        elif op in LOADS:
+            address = effective_address(registers.get(instruction.rs), instruction.imm)
+            value = decode(op, memory.read(address, access_size(op)))
+            registers.set(instruction.rd, value)
+        elif op in STORES:
+            address = effective_address(registers.get(instruction.rs), instruction.imm)
+            memory.write(address, encode(op, registers.get(instruction.rt)))
+        else:
+            raise ValueError(f"unsupported instruction {op.value!r} at pc {pc}")
+
+        executed += 1
+        pc = next_pc
+
+    return ReferenceResult(registers, memory, executed)
