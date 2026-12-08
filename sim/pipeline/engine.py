@@ -1,282 +1,175 @@
-"""Regular (in-order, no out-of-order execution) pipeline engine.   OWNER: P5
-
-Same inputs as Tomasulo (program + SimConfig) and the same output (a Snapshot per cycle),
-so the GUI shows both modes the same way and we can compare cycle counts.
-
-------------------------------------------------------------------------------
-DESIGN (copy into the P5 report section)
-------------------------------------------------------------------------------
-Five stages, in order, at most ONE instruction in each stage:
-
-    IF   fetch                         1 cycle
-    ID   decode + wait for operands    1 cycle, stays here while a RAW hazard stalls it
-    EX   execute                       user latency of the op (FP_ADD, FP_MUL, ADDI, BRANCH...)
-                                       loads/stores: 1 cycle to compute the address
-    MEM  data cache                    loads/stores: cache.access() cycles (hit, or hit + miss
-                                       penalty); every other instruction: 1 cycle, does nothing
-    WB   write the register file       1 cycle
-
-There is only one EX unit and it is not pipelined: a 10-cycle MUL.D blocks EX for 10 cycles,
-and everything behind it waits (structural stall). That is the big difference with Tomasulo,
-where independent instructions run in other stations meanwhile.
-
-How a cycle works (stages handled from WB back to IF, so a stage freed this cycle can be
-filled this cycle, like a real pipeline):
-  * an instruction leaves its stage when it has spent all its cycles there AND the next
-    stage is free; otherwise it stays (stall) and everything behind it stays too
-  * ID -> EX also needs every source register to be ready (see forwarding)
-
-Hazards:
-  * RAW: stall in ID. WITH FORWARDING: a value can be used starting the cycle after it is
-    produced: ALU results at the end of EX, load results at the end of MEM. So the
-    consumer enters EX in the next cycle without waiting for WB.
-  * WAR and WAW cannot happen: instructions read operands (entering EX) and write registers
-    (WB) in program order, and only one instruction is in each stage.
-  * Memory "address clashes" cannot happen either: only one instruction is in MEM at a time,
-    in program order.
-
-Branches:
-  * predicted at IF with the same 2-bit predictor as Tomasulo (sim/tomasulo/predictor.py,
-    starts at 11), so both modes are compared fairly. Predicted taken -> fetch the target next.
-  * resolved at the END of EX. Wrong prediction: the instructions in IF and ID are on the
-    wrong path; they are flushed (never reached EX, so they changed nothing) and fetching
-    restarts from the correct pc in the next cycle.
-
-Timeline columns in the GUI for this mode: issue = cycle it entered ID, exec start/end = EX
-cycles, write = WB cycle. The note shows the MEM cycles and why it stalled.
+"""Regular in-order pipeline (no out-of-order).   OWNER: P5
+IF -> ID -> EX -> MEM -> WB, one instruction per stage.  Design notes: docs/p5_pipeline.md
 """
-from __future__ import annotations
-
 from dataclasses import dataclass, replace
 
-from sim.alu import branch_taken, compute, effective_address
-from sim.config import SimConfig
-from sim.isa import BRANCHES, LATENCY_KEY, LOADS, STORES, Instruction, access_size, decode, encode
+from sim.alu import branch_taken, compute
+from sim.isa import BRANCHES, LATENCY_KEY, LOADS, STORES, access_size, decode, encode
 from sim.memory.cache import DataCache
 from sim.memory.memory import Memory
 from sim.registers import RegisterFile
 from sim.snapshot import Snapshot, TimelineRow
 from sim.tomasulo.predictor import TwoBitPredictor
 
-STAGES = ("IF", "ID", "EX", "MEM", "WB")
-QUEUE_PREVIEW = 8
+MEM_OPS = LOADS | STORES
 
 
 @dataclass
-class _InFlight:
-    """One instruction moving down the pipeline."""
-    instr: Instruction
+class Slot:                       # one instruction inside the pipeline
+    instr: object
     row: TimelineRow
-    remaining: int = 0               # cycles still to spend in the current stage
-    predicted_taken: bool = False    # branches: what IF guessed
-    vj: int | float | None = None    # operand values, read when entering EX
-    vk: int | float | None = None
-    address: int | None = None       # loads/stores, computed in EX
-    result: int | float | None = None
-    result_cycle: int | None = None  # cycle the result was produced (for forwarding)
+    left: int = 1                 # cycles left in its current stage
+    guess: bool = False           # branches: predicted taken?
+    a: object = None              # value of rs
+    b: object = None              # value of rt
+    addr: int = 0
+    result: object = None
+    ready_at: int = None          # cycle the result was made (can forward after it)
 
-    @property
-    def done_here(self) -> bool:
-        return self.remaining <= 0
 
-    @property
-    def writes_register(self) -> bool:
-        return self.instr.rd is not None and self.instr.op not in STORES | BRANCHES
+def writes(s):                    # does it write a register?
+    return s.instr.rd not in (None, "R0")
 
 
 class PipelineEngine:
-    def __init__(self, program: list[Instruction], config: SimConfig, cache=None) -> None:
-        self.program = program
-        self.config = config
+    def __init__(self, program, config, cache=None):
+        self.program, self.config = program, config
         self.memory = Memory(config.memory_size, config.initial_memory)
         self.cache = cache or DataCache(self.memory, config.cache_size, config.block_size,
                                         config.hit_latency, config.miss_penalty)
         self.regs = RegisterFile(config.initial_int_regs, config.initial_fp_regs)
         self.predictor = TwoBitPredictor()
-        self.cycle = 0
-        self.pc = 0                                  # next instruction to fetch
-        self.stages: dict[str, _InFlight | None] = {s: None for s in STAGES}
-        self.timeline: list[TimelineRow] = []
-        self.log: list[str] = []
+        self.cycle = self.pc = 0
+        self.st = {"IF": None, "ID": None, "EX": None, "MEM": None, "WB": None}
+        self.timeline = []
 
-    # ------------------------------------------------------------------ public
-    def is_done(self) -> bool:
-        # an instruction that finished WB is still shown in WB this cycle, but it is done
-        wb = self.stages["WB"]
-        return (self.pc >= len(self.program) and (wb is None or wb.done_here)
-                and all(self.stages[s] is None for s in ("IF", "ID", "EX", "MEM")))
+    def is_done(self):
+        wb = self.st["WB"]
+        return (self.pc >= len(self.program) and (wb is None or wb.left == 0)
+                and not (self.st["IF"] or self.st["ID"] or self.st["EX"] or self.st["MEM"]))
 
-    def step(self) -> Snapshot:
+    def step(self):
         if not self.is_done():
             self.cycle += 1
-            self.log = []
-            self._advance()
-            self._work()
+            self.move()
+            self.work()
         return self.snapshot()
 
-    def snapshot(self) -> Snapshot:
-        return Snapshot(
-            cycle=self.cycle,
-            done=self.is_done(),
-            timeline=[replace(r) for r in self.timeline],
-            int_regs=self.regs.snapshot("R"),
-            fp_regs=self.regs.snapshot("F"),
-            cache=self.cache.lines(),
-            cache_hits=self.cache.hits,
-            cache_misses=self.cache.misses,
-            queue=[str(i) for i in self.program[self.pc:self.pc + QUEUE_PREVIEW]],
-            predictor=self.predictor.snapshot(),
-            pipeline={s: (str(f.instr) if f else "") for s, f in self.stages.items()},
-            log=list(self.log),
-        )
-
-    # ------------------------------------------------- 1. move between stages
-    def _advance(self) -> None:
-        """Move instructions forward, back to front. Each move starts the new stage's cycles."""
-        st = self.stages
-
-        wb = st["WB"]
-        if wb and wb.done_here:                       # finished WB last cycle: retire
-            st["WB"] = None
-
-        mem = st["MEM"]
-        if mem and mem.done_here and st["WB"] is None:
-            st["MEM"], st["WB"] = None, mem
-            mem.remaining = 1
-
-        ex = st["EX"]
-        if ex and ex.done_here and st["MEM"] is None:
-            st["EX"], st["MEM"] = None, ex
-            if ex.instr.op in LOADS | STORES:
-                ex.remaining = self.cache.access(ex.address, access_size(ex.instr.op), self.cycle)
-                ex.row.note = f"MEM {self.cycle}-{self.cycle + ex.remaining - 1}"
+    # ---- 1. move instructions forward (back to front) ----
+    def move(self):
+        st = self.st
+        if st["WB"] and st["WB"].left == 0:
+            st["WB"] = None                                   # retire
+        if self.can_go("MEM", "WB"):
+            self.go("MEM", "WB", 1)
+        if self.can_go("EX", "MEM"):
+            s = st["EX"]
+            if s.instr.op in MEM_OPS:
+                self.go("EX", "MEM", self.cache.access(s.addr, access_size(s.instr.op), self.cycle))
             else:
-                ex.remaining = 1
-
-        idd = st["ID"]
-        if idd and idd.done_here:
-            if st["EX"] is not None:
-                idd.row.note = f"stall: EX busy with {st['EX'].instr}"
-            else:
-                waiting_on = self._raw_hazard(idd)
-                if waiting_on:
-                    idd.row.note = f"RAW stall: waiting for {waiting_on}"
-                else:
-                    self._read_operands(idd)
-                    st["ID"], st["EX"] = None, idd
-                    idd.remaining = self._ex_latency(idd.instr)
-                    idd.row.exec_start = self.cycle
-                    idd.row.note = ""
-
-        iff = st["IF"]
-        if iff and iff.done_here and st["ID"] is None:
-            st["IF"], st["ID"] = None, iff
-            iff.remaining = 1
-            iff.row.issue = self.cycle
-
+                self.go("EX", "MEM", 1)
+        if self.can_go("ID", "EX") and not self.raw_stall(st["ID"]):
+            s = st["ID"]
+            s.a, s.b = self.read(s.instr.rs), self.read(s.instr.rt)
+            s.row.exec_start = self.cycle
+            self.go("ID", "EX", self.ex_latency(s.instr.op))
+        if self.can_go("IF", "ID"):
+            st["IF"].row.issue = self.cycle
+            self.go("IF", "ID", 1)
         if st["IF"] is None and self.pc < len(self.program):
-            self._fetch()
+            self.fetch()
 
-    def _fetch(self) -> None:
+    def can_go(self, a, b):           # finished in stage a, and stage b is empty
+        return self.st[a] is not None and self.st[a].left == 0 and self.st[b] is None
+
+    def go(self, a, b, cycles):
+        self.st[b], self.st[a] = self.st[a], None
+        self.st[b].left = cycles
+
+    def fetch(self):
         instr = self.program[self.pc]
-        row = TimelineRow(seq=len(self.timeline), pc=instr.pc, text=str(instr),
-                          iteration=sum(1 for r in self.timeline if r.pc == instr.pc))
+        row = TimelineRow(len(self.timeline), instr.pc, str(instr),
+                          iteration=sum(r.pc == instr.pc for r in self.timeline))
         self.timeline.append(row)
-        f = _InFlight(instr, row, remaining=1)
-        self.stages["IF"] = f
+        s = self.st["IF"] = Slot(instr, row)
+        self.pc += 1
         if instr.op in BRANCHES:
-            f.predicted_taken = self.predictor.predict(instr.pc)
-            self.pc = instr.target if f.predicted_taken else instr.pc + 1
-            self.log.append(f"IF {instr}: predicted {'taken' if f.predicted_taken else 'not taken'}")
-        else:
-            self.pc += 1
+            s.guess = self.predictor.predict(instr.pc)
+            if s.guess:
+                self.pc = instr.target
 
-    # -------------------------------------------------- 2. work in each stage
-    def _work(self) -> None:
-        """Every instruction spends one cycle in its stage; finish the stage's job on the last one."""
-        for stage in ("WB", "MEM", "EX", "ID", "IF"):
-            f = self.stages[stage]
-            if f is None or f.done_here:
-                continue                              # empty, or stalled after finishing
-            f.remaining -= 1
-            if f.done_here:
-                getattr(self, f"_finish_{stage.lower()}", lambda _f: None)(f)
+    def ex_latency(self, op):
+        if op in MEM_OPS:
+            return 1                                          # address calculation
+        return max(1, self.config.latencies[LATENCY_KEY[op]])
 
-    def _finish_ex(self, f: _InFlight) -> None:
-        op = f.instr.op
-        f.row.exec_end = self.cycle
-        if op in LOADS | STORES:
-            f.address = effective_address(int(f.vj), f.instr.imm)
-        elif op in BRANCHES:
-            self._resolve_branch(f, branch_taken(op, int(f.vj), int(f.vk)))
-        else:
-            f.result = compute(op, f.vj, f.vk, f.instr.imm)
-            f.result_cycle = self.cycle               # forwardable from the next cycle
+    # ---- 2. every instruction spends one cycle in its stage ----
+    def work(self):
+        for name in ("WB", "MEM", "EX", "ID", "IF"):
+            s = self.st[name]
+            if s is None or s.left == 0:                      # empty, or stalled
+                continue
+            s.left -= 1
+            if s.left == 0:
+                self.finish(name, s)
 
-    def _finish_mem(self, f: _InFlight) -> None:
-        op = f.instr.op
-        if op in LOADS:
-            f.result = decode(op, self.cache.read(f.address, access_size(op)))
-            f.result_cycle = self.cycle
-        elif op in STORES:
-            self.cache.write(f.address, encode(op, f.vk))
-            self.log.append(f"{f.instr}: stored to address {f.address}")
+    def finish(self, stage, s):
+        op = s.instr.op
+        if stage == "EX":
+            s.row.exec_end = self.cycle
+            if op in MEM_OPS:
+                s.addr = int(s.a) + s.instr.imm
+            elif op in BRANCHES:
+                self.resolve(s, branch_taken(op, s.a, s.b))
+            else:
+                s.result, s.ready_at = compute(op, s.a, s.b, s.instr.imm), self.cycle
+        elif stage == "MEM" and op in LOADS:
+            s.result, s.ready_at = decode(op, self.cache.read(s.addr, access_size(op))), self.cycle
+        elif stage == "MEM" and op in STORES:
+            self.cache.write(s.addr, encode(op, s.b))
+        elif stage == "WB":
+            s.row.write = self.cycle
+            if writes(s):
+                self.regs.set(s.instr.rd, s.result)
 
-    def _finish_wb(self, f: _InFlight) -> None:
-        f.row.write = self.cycle
-        if f.writes_register:
-            self.regs.set(f.instr.rd, f.result)
-
-    # ------------------------------------------------------------ branches
-    def _resolve_branch(self, f: _InFlight, taken: bool) -> None:
-        self.predictor.update(f.instr.pc, taken)
-        bits = self.predictor.snapshot()[f.instr.pc]
-        outcome = "taken" if taken else "not taken"
-        if taken == f.predicted_taken:
-            f.row.note = f"{outcome}, predicted correctly; bits now {bits}"
+    def resolve(self, s, taken):      # branch finished EX
+        self.predictor.update(s.instr.pc, taken)
+        if taken == s.guess:
             return
-        flushed = 0
-        for stage in ("IF", "ID"):                    # younger instructions = wrong path
-            victim = self.stages[stage]
-            if victim is not None:
-                victim.row.flushed = True
-                victim.row.note = f"flushed ({f.instr} mispredicted)"
-                self.stages[stage] = None
-                flushed += 1
-        self.pc = f.instr.target if taken else f.instr.pc + 1
-        f.row.note = f"{outcome}, MISPREDICTED, flushed {flushed}; bits now {bits}"
-        self.log.append(f"{f.instr}: misprediction, flushed {flushed}, next pc {self.pc}")
+        for name in ("IF", "ID"):                             # wrong path: throw away
+            if self.st[name]:
+                self.st[name].row.flushed = True
+                self.st[name] = None
+        self.pc = s.instr.target if taken else s.instr.pc + 1
 
-    # ------------------------------------------------- RAW hazards / forwarding
-    def _producer(self, reg: str) -> _InFlight | None:
-        """Youngest instruction AHEAD of ID that will write `reg` (EX is the youngest)."""
-        if reg.upper() == "R0":
-            return None
-        for stage in ("EX", "MEM", "WB"):
-            f = self.stages[stage]
-            if f is not None and f.writes_register and f.instr.rd == reg.upper():
-                return f
+    # ---- RAW hazards + forwarding ----
+    def producer(self, reg):          # youngest instruction ahead of ID that writes reg
+        for name in ("EX", "MEM", "WB"):
+            s = self.st[name]
+            if s and writes(s) and s.instr.rd == reg:
+                return s
         return None
 
-    def _raw_hazard(self, f: _InFlight) -> str | None:
-        """Name of the register we must wait for, or None if all sources can be read now."""
-        for reg in f.instr.sources:
-            p = self._producer(reg)
-            if p is not None and (p.result_cycle is None or p.result_cycle >= self.cycle):
-                return f"{reg} from {p.instr}"
-        return None
+    def raw_stall(self, s):
+        for reg in s.instr.sources:
+            p = self.producer(reg)
+            if p and (p.ready_at is None or p.ready_at >= self.cycle):
+                return True                                   # value not made yet
+        return False
 
-    def _value(self, reg: str | None):
+    def read(self, reg):              # forwarded value, or from the register file
         if reg is None:
             return None
-        p = self._producer(reg)
-        return p.result if p is not None else self.regs.get(reg)   # forwarded, or register file
+        p = self.producer(reg)
+        return p.result if p else self.regs.get(reg)
 
-    def _read_operands(self, f: _InFlight) -> None:
-        f.vj = self._value(f.instr.rs)
-        f.vk = self._value(f.instr.rt)
-
-    def _ex_latency(self, instr: Instruction) -> int:
-        if instr.op in LOADS | STORES:
-            return 1                                  # address calculation
-        return max(1, self.config.latency_of(LATENCY_KEY[instr.op]))
+    def snapshot(self):
+        return Snapshot(
+            cycle=self.cycle, done=self.is_done(),
+            timeline=[replace(r) for r in self.timeline],
+            int_regs=self.regs.snapshot("R"), fp_regs=self.regs.snapshot("F"),
+            cache=self.cache.lines(), cache_hits=self.cache.hits, cache_misses=self.cache.misses,
+            queue=[str(i) for i in self.program[self.pc:self.pc + 8]],
+            predictor=self.predictor.snapshot(),
+            pipeline={name: str(s.instr) if s else "" for name, s in self.st.items()},
+        )
