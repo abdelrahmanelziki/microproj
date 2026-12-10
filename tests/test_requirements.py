@@ -98,3 +98,15 @@ def test_regular_pipeline_starts_in_order():
     s = run("pipeline", parse_file("programs/hazards_no_loop.asm"), cfg())[-1]
     starts = [r.exec_start for r in s.timeline if r.exec_start and not r.flushed]
     assert starts == sorted(starts)
+
+
+def test_lecture_1_2_3_instruction_format():
+    """Examples written exactly as in Lectures 1-2-3 (textbook Figures A.23-A.25)."""
+    prog = parse_program("LD R1,30(R2)\nLW R1,60(R2)\nL.S F0,50(R3)\nL.D F0,50(R2)\n"
+                         "SD R3,500(R4)\nSW R3,500(R4)\nS.S F0,40(R3)\nS.D F0,40(R3)\n"
+                         "ADDI R1,R2,#3\nSUBI R1,R1,#8\nname: BNE R3,R4,name")
+    ld, sd, addi, bne = prog[0], prog[4], prog[8], prog[10]
+    assert (ld.rd, ld.rs, ld.imm) == ("R1", "R2", 30)
+    assert (sd.rt, sd.rs, sd.imm) == ("R3", "R4", 500)
+    assert (addi.rd, addi.rs, addi.imm) == ("R1", "R2", 3)
+    assert (bne.rs, bne.rt, bne.target) == ("R3", "R4", 10)
