@@ -1,5 +1,6 @@
 """Regular in-order pipeline (no out-of-order).   OWNER: P5
-IF -> ID -> EX -> MEM -> WB, one instruction per stage.  Design notes: docs/p5_pipeline.md
+IF -> ID -> EX -> MEM -> WB. One instruction per stage, except EX: the execution units are
+pipelined, so EX holds several (one enters per cycle, they leave in order).  Notes: docs/p5_pipeline.md
 """
 from dataclasses import dataclass, replace
 
@@ -40,13 +41,14 @@ class PipelineEngine:
         self.regs = RegisterFile(config.initial_int_regs, config.initial_fp_regs)
         self.predictor = TwoBitPredictor()
         self.cycle = self.pc = 0
-        self.st = {"IF": None, "ID": None, "EX": None, "MEM": None, "WB": None}
+        self.st = {"IF": None, "ID": None, "MEM": None, "WB": None}
+        self.ex = []                  # instructions in EX, oldest first
         self.timeline = []
 
     def is_done(self):
         wb = self.st["WB"]
         return (self.pc >= len(self.program) and (wb is None or wb.left == 0)
-                and not (self.st["IF"] or self.st["ID"] or self.st["EX"] or self.st["MEM"]))
+                and not (self.st["IF"] or self.st["ID"] or self.ex or self.st["MEM"]))
 
     def step(self):
         if not self.is_done():
@@ -62,17 +64,15 @@ class PipelineEngine:
             st["WB"] = None                                   # retire
         if self.can_go("MEM", "WB"):
             self.go("MEM", "WB", 1)
-        if self.can_go("EX", "MEM"):
-            s = st["EX"]
-            if s.instr.op in MEM_OPS:
-                self.go("EX", "MEM", self.cache.access(s.addr, access_size(s.instr.op), self.cycle))
-            else:
-                self.go("EX", "MEM", 1)
-        if self.can_go("ID", "EX") and not self.raw_stall(st["ID"]):
-            s = st["ID"]
+        if self.ex and self.ex[0].left == 0 and st["MEM"] is None:   # oldest in EX leaves first
+            s = st["MEM"] = self.ex.pop(0)
+            s.left = self.cache.access(s.addr, access_size(s.instr.op), self.cycle)                 if s.instr.op in MEM_OPS else 1
+        if st["ID"] and st["ID"].left == 0 and not self.raw_stall(st["ID"]):
+            s, st["ID"] = st["ID"], None
             s.a, s.b = self.read(s.instr.rs), self.read(s.instr.rt)
             s.row.exec_start = self.cycle
-            self.go("ID", "EX", self.ex_latency(s.instr.op))
+            s.left = self.ex_latency(s.instr.op)
+            self.ex.append(s)                                   # pipelined: EX never "busy"
         if self.can_go("IF", "ID"):
             st["IF"].row.issue = self.cycle
             self.go("IF", "ID", 1)
@@ -105,9 +105,9 @@ class PipelineEngine:
 
     # ---- 2. every instruction spends one cycle in its stage ----
     def work(self):
-        for name in ("WB", "MEM", "EX", "ID", "IF"):
-            s = self.st[name]
-            if s is None or s.left == 0:                      # empty, or stalled
+        slots = [("WB", self.st["WB"]), ("MEM", self.st["MEM"])] + [("EX", s) for s in self.ex]             + [("ID", self.st["ID"]), ("IF", self.st["IF"])]
+        for name, s in slots:
+            if s is None or s.left == 0 or s.row.flushed:     # empty, stalled, or just flushed
                 continue
             s.left -= 1
             if s.left == 0:
@@ -136,16 +136,17 @@ class PipelineEngine:
         self.predictor.update(s.instr.pc, taken)
         if taken == s.guess:
             return
-        for name in ("IF", "ID"):                             # wrong path: throw away
-            if self.st[name]:
-                self.st[name].row.flushed = True
-                self.st[name] = None
+        wrong = self.ex[self.ex.index(s) + 1:] + [self.st["ID"], self.st["IF"]]
+        for w in wrong:                                       # wrong path: throw away
+            if w:
+                w.row.flushed = True
+        del self.ex[self.ex.index(s) + 1:]
+        self.st["ID"] = self.st["IF"] = None
         self.pc = s.instr.target if taken else s.instr.pc + 1
 
     # ---- RAW hazards + forwarding ----
     def producer(self, reg):          # youngest instruction ahead of ID that writes reg
-        for name in ("EX", "MEM", "WB"):
-            s = self.st[name]
+        for s in self.ex[::-1] + [self.st["MEM"], self.st["WB"]]:
             if s and writes(s) and s.instr.rd == reg:
                 return s
         return None
@@ -171,5 +172,9 @@ class PipelineEngine:
             cache=self.cache.lines(), cache_hits=self.cache.hits, cache_misses=self.cache.misses,
             queue=[str(i) for i in self.program[self.pc:self.pc + 8]],
             predictor=self.predictor.snapshot(),
-            pipeline={name: str(s.instr) if s else "" for name, s in self.st.items()},
+            pipeline={"IF": str(self.st["IF"].instr) if self.st["IF"] else "",
+                      "ID": str(self.st["ID"].instr) if self.st["ID"] else "",
+                      "EX": " | ".join(str(s.instr) for s in self.ex),
+                      "MEM": str(self.st["MEM"].instr) if self.st["MEM"] else "",
+                      "WB": str(self.st["WB"].instr) if self.st["WB"] else ""},
         )
