@@ -37,6 +37,7 @@ class TomasuloEngine:
             s.cdb_this_cycle = []
             s.log = []
             s.busy_at_cycle_start = {e.tag for e in s.entries() if e.busy}
+            s.mem_done_this_cycle = []
             self.backend.write_back(s)
             self.backend.execute(s)
             self.frontend.issue(s)

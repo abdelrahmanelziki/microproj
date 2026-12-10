@@ -52,12 +52,14 @@ output (one Snapshot per cycle), so the GUI shows both modes the same way.
 
 | Program | Pipeline | Tomasulo |
 |---|---|---|
-| example_loop | 94 | 51 |
+| example_loop | 94 | 65 |
 | cache_misses | 41 | 22 |
-| hazards_no_loop | 68 | 56 |
+| hazards_no_loop | 78 | 66 |
 | nested_branches | 29 | 42 |
 | practice7_question (MUL 6, ADD 4) | 26 | 22 |
 
-Tomasulo wins when long operations or cache misses can overlap. `nested_branches` is the
+(Default latencies and station sizes.) Tomasulo wins when long operations or cache misses can
+overlap. In `example_loop` each `S.D 0(R1)` has the same address as its iteration's `L.D 0(R1)`,
+so Tomasulo may not issue it until the load writes back (the quiz rule), which holds up issue. `nested_branches` is the
 exception: our Tomasulo lets nothing after a branch start executing until the branch writes
 back, while the pipeline knows the outcome right after EX.
