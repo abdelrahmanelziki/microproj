@@ -49,7 +49,7 @@ Branches: our approach (no speculation, flush on misprediction)
 """
 from __future__ import annotations
 
-from sim.isa import BRANCHES, LOADS, STORES, Instruction
+from sim.isa import BRANCHES, LOADS, STORES, Instruction, access_size
 from sim.tomasulo.predictor import STRONGLY_TAKEN, TwoBitPredictor
 from sim.tomasulo.state import StationEntry, TomasuloState
 
@@ -79,6 +79,10 @@ class Frontend:
         if entry is None:
             state.log.append(f"structural stall: no free {instr.station_type.value} "
                              f"station for {instr}")
+            return False
+        clash = self._address_clash(state, instr)
+        if clash:
+            state.log.append(f"address clash: {instr} waits for {clash} before issuing")
             return False
 
         entry.busy = True
@@ -116,6 +120,33 @@ class Frontend:
         self.pending.append((entry.tag, {}))
         state.log.append(f"{entry.tag} {instr} predicted {'taken' if taken else 'not taken'} "
                          f"(bits {self.predictor.snapshot()[instr.pc]})")
+
+    def _address_clash(self, state: TomasuloState, instr: Instruction) -> str | None:
+        """Address clash at issue (lecture/quiz rule). Returns what we wait for, or None.
+
+        Only when this load/store's address is known now (base register ready). A load clashes
+        with an older pending store; a store with an older pending load or store, when their
+        bytes overlap. Ones that wrote back this cycle still count (they free up next cycle)."""
+        if instr.op not in LOADS and instr.op not in STORES:
+            return None
+        base, tag = self._read_source(state, instr.rs)
+        if tag is not None:
+            return None                     # address unknown yet: the back end checks later
+        start = int(base) + instr.imm
+        end = start + access_size(instr.op)
+        is_store = instr.op in STORES
+        pending = []                        # (who, first byte, end, is_store)
+        for e in state.busy_entries():
+            if e.instr.op in LOADS | STORES and e.qj is None and e.vj is not None:
+                a = int(e.vj) + e.instr.imm
+                pending.append((e.tag, a, a + access_size(e.instr.op), e.instr.op in STORES))
+        for cyc, a, a_end, st in state.mem_done_this_cycle:
+            if cyc == state.cycle:
+                pending.append(("a load/store writing back this cycle", a, a_end, st))
+        for who, other_start, other_end, other_is_store in pending:
+            if (is_store or other_is_store) and start < other_end and other_start < end:
+                return who
+        return None
 
     def _read_source(self, state: TomasuloState, reg: str | None) -> tuple[object, str | None]:
         """(value, None) if the register is ready, else (None, producer tag)."""

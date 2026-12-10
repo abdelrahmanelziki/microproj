@@ -12,6 +12,11 @@ So with these fields:
     may start executing in N+1 (check `entry.ready_cycle < state.cycle`)
   * an entry whose exec_end = N writes back in cycle N+1 at the earliest
   * an entry with blocked_by_branch set must NOT start executing (no speculation)
+  * a station freed by write-back in cycle N can take a new instruction in N+1, not N
+  * address clash known at issue (base register ready): the load/store is NOT issued while an
+    older load/store to an overlapping address is pending (load after store, store after
+    load or store). It issues the cycle after that one writes back. Unknown address at issue:
+    it issues, and the back end blocks it at execute instead.
 """
 from __future__ import annotations
 
@@ -76,10 +81,16 @@ class TomasuloState:
         self.cdb_this_cycle: list[str] = []  # filled by write_back, shown in the GUI
         self.log: list[str] = []             # free-text events for this cycle
         self.predictor = None                # set by the front end (has .snapshot())
+        self.busy_at_cycle_start: set[str] = set()   # tags busy when this cycle began
+        # loads/stores that wrote back: (cycle, first byte, end, is_store). One that wrote
+        # back THIS cycle still blocks an address-clashing issue until next cycle.
+        self.mem_done_this_cycle: list[tuple[int, int, int, bool]] = []
 
     # --- helpers both sides can use ---
     def free_entry(self, typ: StationType) -> StationEntry | None:
-        return next((e for e in self.stations[typ] if not e.busy), None)
+        """A free station. One freed THIS cycle (by its write-back) is reused only next cycle."""
+        return next((e for e in self.stations[typ]
+                     if not e.busy and e.tag not in self.busy_at_cycle_start), None)
 
     def entries(self) -> list[StationEntry]:
         return [e for rows in self.stations.values() for e in rows]

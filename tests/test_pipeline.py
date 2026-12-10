@@ -56,13 +56,14 @@ def test_load_use_waits_for_mem():
     assert r[1].exec_start == 6
 
 
-def test_long_op_blocks_ex():
+def test_ex_units_are_pipelined_but_leave_in_order():
     cfg = SimConfig()
     cfg.latencies["FP_MUL"] = 5
     _, h = run([ins(0, Op.MUL_D, "F0", "F2", "F4"), ins(1, Op.ADDI, "R1", "R0", imm=1)], cfg)
     r = rows(h)
-    assert (r[0].exec_start, r[0].exec_end) == (3, 7)
-    assert r[1].exec_start == 8                            # independent, but EX was busy
+    assert (r[0].exec_start, r[0].exec_end, r[0].write) == (3, 7, 9)
+    assert (r[1].exec_start, r[1].exec_end) == (4, 4)      # enters EX while MUL.D is still there
+    assert r[1].write == 10                                 # but leaves EX after it (in order)
 
 
 def test_misprediction_flushes_and_fixes_pc():

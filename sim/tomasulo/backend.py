@@ -90,6 +90,8 @@ class Backend:
         if instr is None:
           continue
         if instr.op in STORES:
+          state.mem_done_this_cycle.append(
+            (state.cycle, entry.address, entry.address + access_size(instr.op), True))
           state.cache.write(entry.address, encode(instr.op, entry.vk))
           state.row(entry).write = state.cycle
           state.log.append(f"{entry.tag} stored to address {entry.address}")
@@ -107,6 +109,9 @@ class Backend:
         state.row(entry).note = "waiting for CDB"
 
       for entry in candidates[:state.config.cdb_count]:
+        if entry.instr.op in LOADS:
+          state.mem_done_this_cycle.append(
+            (state.cycle, entry.address, entry.address + access_size(entry.instr.op), False))
         value = entry.result
         state.cdb_this_cycle.append(f"{entry.tag} -> {value}")
         for waiting in state.entries():
